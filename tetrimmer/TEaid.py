@@ -3,6 +3,8 @@ import os
 import subprocess
 import traceback
 
+from Bio import SeqIO
+
 from functions import (
     blast,
     check_terminal_repeat,
@@ -211,7 +213,27 @@ class TEAid:
             anchor_ends=True,  # input and final consensus sequences do not carry extension flanks
         )
 
+        # Keep the positions of the terminal repeat pair, [start, end] with 0-based start and exclusive end.
+        # They are used to check if the terminal repeats end exactly at the sequence ends.
+        if found_match == 'LTR':
+            self.terminal_repeat_boundary = LTR_boundary
+        elif found_match == 'TIR':
+            self.terminal_repeat_boundary = TIR_boundary
+        else:
+            self.terminal_repeat_boundary = None
+
         return found_match
+
+    def terminal_repeat_at_sequence_ends(self, tolerance=3):
+        """
+        True if the terminal repeat pair found by teaid_check_termina_repeat() starts and ends within
+        <tolerance> nucleotides of the two sequence ends. Call teaid_check_termina_repeat() first.
+        """
+        boundary = getattr(self, 'terminal_repeat_boundary', None)
+        if boundary is None or len(boundary) != 2:
+            return False
+        seq_length = len(SeqIO.read(self.input_file, 'fasta').seq)
+        return int(boundary[0]) <= tolerance and (seq_length - int(boundary[1])) <= tolerance
 
     #####################################################################################################
     # Code block: Check number of BLAST full-length hits

@@ -1786,11 +1786,16 @@ def find_boundary_and_crop(
         )
         TE_aid_plot = TE_aid_object.run(title="after")
 
+        # Terminal repeats of the final consensus sequence. found_match_final could be False, LTR or TIR
+        found_match_final = TE_aid_object.teaid_check_termina_repeat()
+
+        # True when the LTR or TIR pair ends exactly at the two ends of the final consensus sequence
+        terminal_repeat_at_ends = TE_aid_object.terminal_repeat_at_sequence_ends()
+
         if found_match_crop in ("LTR", "TIR"):
             found_match = found_match_crop
         else:
-            # found_match could be False LTR or TIR
-            found_match = TE_aid_object.teaid_check_termina_repeat()
+            found_match = found_match_final
 
         # Read the TEAid blastp result and store in the final summary file
         TE_aid_output_dir_orf_cons_folder = os.path.join(output_dir, f'{os.path.basename(orf_cons)}_TEaid')
@@ -2043,6 +2048,29 @@ def find_boundary_and_crop(
         if (evaluation_level == "Need_check" and final_start >= 40 and
                 abs(MSA_length - final_end) >= 40 and blast_full_length_n >= 3):
             evaluation_level = "Reco_check"
+
+        # Structure-aware evaluation. The evaluation above only compares the boundaries defined by the MSA
+        # and by the BLAST coverage. Target site duplications and terminal repeats are independent evidence
+        # for the boundaries that are actually used for the consensus sequence:
+        #   - TSDs are searched directly next to the final boundaries, and the boundaries are moved next to
+        #     the TSDs when they are found
+        #   - terminal_repeat_at_ends means the LTR or TIR pair ends exactly at the two ends of the consensus
+        # With at least 3 full length copies in the genome and enough extension:
+        #   TSDs and terminal repeats at the ends -> "Perfect"
+        #   TSDs or terminal repeats at the ends  -> at least "Good"
+        tsd_found = bool(tsd_result and tsd_result.get('found'))
+        evaluation_before_structure = evaluation_level
+        if extension_enough and blast_full_length_n >= 3:
+            if tsd_found and terminal_repeat_at_ends:
+                evaluation_level = "Perfect"
+            elif (tsd_found or terminal_repeat_at_ends) and evaluation_level in ("Need_check", "Reco_check"):
+                evaluation_level = "Good"
+
+        logging.info(
+            f'{uniq_seq_name} boundary evidence: TSD={format_tsd(tsd_result, reverse_complement)}, '
+            f'terminal repeat={found_match_final}, terminal repeat at ends={terminal_repeat_at_ends}, '
+            f'full length copies={blast_full_length_n}, evaluation {evaluation_before_structure} -> {evaluation_level}'
+        )
 
         output_genome_cov_len = TE_aid_object.te_genome_coverage()
 
