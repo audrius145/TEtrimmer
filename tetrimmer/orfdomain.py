@@ -4,6 +4,7 @@ import logging
 import os
 import os.path
 import shutil
+import shlex
 import subprocess
 import urllib.request
 
@@ -258,7 +259,7 @@ class PlotPfam:
         if os.path.getsize(output_orf_file) == 0:
             return False
 
-        change_orf_name = f"cat {output_orf_file} | awk '{{if(/>/){{print $1$2$3$4}}else{{print}}}}' > {self.output_orf_file_name_modified}"
+        change_orf_name = f"cat {shlex.quote(str(output_orf_file))} | awk '{{if(/>/){{print $1$2$3$4}}else{{print}}}}' > {shlex.quote(str(self.output_orf_file_name_modified))}"
 
         try:
             subprocess.run(
@@ -276,11 +277,11 @@ class PlotPfam:
 
         # Generate orf table for orf plot
         output_orf_file_name_modified_table = (
-            f"cat {self.output_orf_file_name_modified} | grep '>' | "
+            f"cat {shlex.quote(str(self.output_orf_file_name_modified))} | grep '>' | "
             f"sed -e 's/>//g' -e 's/\\[/\\t/g' -e 's/-/\\t/g' -e 's/\\]//g' | "
             f'awk \'BEGIN{{OFS="\\t"; print "TE_name", "orf_start", "orf_end", "direction", "orf_name"}}{{n=split($1, arr, "_"); '
             f'if($3>$2){{print $1, $2, $3, "+", "ORF"arr[n]}}else{{print $1, $3, $2, "-", "ORF"arr[n]}}}}\' '
-            f'> {self.output_orf_file_name_modified_table}'
+            f'> {shlex.quote(str(self.output_orf_file_name_modified_table))}'
         )
         try:
             subprocess.run(
@@ -344,11 +345,11 @@ class PlotPfam:
 
         # Modify PFAM output file for plot
         modify_pfam_result = (
-            f"cat {output_pfam_file} | grep -v '^#' | grep -v '^$' | "
-            f"sed -e 's/\\[/ /g' -e 's/-/ /g' -e 's/\\]//g' | "
+            f"cat {shlex.quote(str(output_pfam_file))} | grep -v '^#' | grep -v '^$' | "
+            f"sed -e 's/\\[/ /' -e 's/-/ /' -e 's/\\]//' | "
             f'awk \'BEGIN{{OFS="\\t";print "TE_name", "orf_start", "orf_end", "domain_start", "domain_end", "direction", "domain_name", "domain_reference"}} '
             f'{{if($3>$2){{print $1, $2, $3, $2+$4*3-3, $2+$5*3-1, "+", $9, $8}}else{{print $1, $3, $2, $2-$5*3+1, $2-$4*3+3, "-", $9, $8}}}}\' '
-            f'> {self.output_pfam_file_modified}'
+            f'> {shlex.quote(str(self.output_pfam_file_modified))}'
         )
 
         try:

@@ -2,7 +2,9 @@
 import gzip
 import logging
 import os
+import re
 import shutil
+import shlex
 import subprocess
 import time
 import traceback
@@ -18,6 +20,7 @@ from boundarycrop import find_boundary_and_crop
 from functions import (
     blast,
     cd_hit_est,
+    cd_hit_est_2d,
     check_bed_uniqueness,
     copy_files_with_start_pattern,
     extract_fasta,
@@ -46,8 +49,9 @@ from TEaid import low_copy_full_blast_and_terminal_check_plus_teaid_plotting
 
 # Define a function to check the progress file, which will be used to continue analysis if program exited prematurely
 def check_progress_file(progress_file_path):
-    # Read the progress file into a pandas DataFrame
-    df = pd.read_csv(progress_file_path)
+    # Read the progress file into a pandas DataFrame. Sequence names are read as plain strings, otherwise
+    # names like "101", "007" or "NA" are converted to numbers or NaN and no longer match the input names.
+    df = pd.read_csv(progress_file_path, converters={'input_name': str, 'output_name': str})
 
     # Calculate skipped and low copy element number
     skipped_count = df[df['status'].astype(str).str.strip().str.lower() == 'skipped'].shape[0]
@@ -67,6 +71,100 @@ def check_progress_file(progress_file_path):
     local_completed_sequences = df['input_name'].unique().tolist()
 
     return local_completed_sequences, skipped_count, low_copy_count, classified_pro
+
+
+def count_failed_sequences(progress_file_path):
+    """Number of input sequences whose analysis failed (status starts with "failed")."""
+    df = pd.read_csv(progress_file_path, converters={'input_name': str, 'output_name': str})
+    failed = df[df['status'].astype(str).str.strip().str.lower().str.startswith('failed')]
+    return failed['input_name'].nunique()
+
+
+def sanitize_seq_name(seq_name):
+    """
+    Sequence names become file names and are used in shell commands. Convert '/', ' ', '-', ':', '...' and '|'
+    to '_' (as before) and every other character that is not a letter, a number, '_' or '.' as well.
+    """
+    for old in ('/', ' ', '-', ':', '...', '|'):
+        seq_name = seq_name.replace(old, '_')
+    return re.sub(r'[^A-Za-z0-9_.]', '_', seq_name)
+
+
+def handle_sequence_failed(seq_obj, progress_file, final_con_file, stage, write_input=True, debug=False):
+    """
+    Called when the analysis of a sequence stopped with an error or a timeout. The failure is recorded in the
+    summary file (status "failed_<stage>") and, when no TEtrimmer consensus of this sequence is in the
+    library, the original input sequence is written to the consensus library with the tag "Not_curated",
+    so that the TE family is not lost.
+    """
+    seq_name = seq_obj.get_seq_name()
+    try:
+        input_fasta = seq_obj.get_input_fasta()
+
+        if write_input and os.path.exists(input_fasta):
+            record = SeqIO.read(input_fasta, 'fasta')
+            with open(final_con_file, 'a') as f:
+                f.write(
+                    '>' + seq_name + '#' + seq_obj.get_old_TE_type() + '\tNot_curated' + '\n'
+                    + str(record.seq) + '\n'
+                )
+
+        if write_input:
+            # The library contains the input sequence, so the summary row has to describe the input
+            # sequence and not an unfinished or rejected consensus sequence
+            seq_obj.consi_obj_list = []
+
+        seq_obj.update_status(f'failed_{stage}', progress_file)
+
+        # The sequence is recorded as analysed, delete the separated input file like for finished sequences
+        if os.path.exists(input_fasta):
+            os.remove(input_fasta)
+
+    except Exception as e:
+        logging.error(f'\nAn error occurred while handling failed sequence {seq_name}:\n {e}\n')
+
+
+def remove_unfinished_consensus(fasta_files, unfinished_names, complete_names):
+    """
+    Used for --continue_analysis. Consensus sequences are appended to the library while a sequence is being
+    analysed, but the sequence is only recorded in the summary file when it is finished. When a run is
+    interrupted, sequences without summary record can therefore already have consensus sequences in the
+    library. They are analysed again, so remove their old entries to avoid duplicated sequences.
+    """
+    unfinished_names = set(unfinished_names)
+    complete_names = set(complete_names)
+    removed_n = 0
+
+    def is_unfinished(record_id):
+        output_name = record_id.split('#')[0]
+        if output_name in complete_names:
+            return False
+        if output_name in unfinished_names:
+            return True
+        # Second and further consensus sequences of one input sequence are named <name>_01, <name>_02 ...
+        match = re.match(r'^(.*)_\d{2,}$', output_name)
+        return bool(match) and match.group(1) in unfinished_names
+
+    for fasta_file in fasta_files:
+        if not fasta_file or not os.path.exists(fasta_file) or os.path.getsize(fasta_file) == 0:
+            continue
+        kept_lines = []
+        keep = True
+        removed_here = 0
+        with open(fasta_file, 'r') as f:
+            for line in f:
+                if line.startswith('>'):
+                    keep = not is_unfinished(line[1:].split()[0] if line[1:].strip() else '')
+                    if not keep:
+                        removed_here += 1
+                if keep:
+                    kept_lines.append(line)
+        if removed_here:
+            with open(fasta_file, 'w') as f:
+                f.writelines(kept_lines)
+            removed_n += removed_here
+
+    return removed_n
 
 
 def change_permissions_recursive(input_dir, mode):
@@ -169,7 +267,7 @@ def check_database(genome_file, idx_dir=None, search_type='blast'):
                 #logging.info(f"Pre-built blast database not found at: {output_database_path}")
                 try:
                     makeblastdb_cmd = (
-                        f'makeblastdb -in {genome_file} -dbtype nucl -out {output_database_path} '
+                        f'makeblastdb -in {shlex.quote(str(genome_file))} -dbtype nucl -out {shlex.quote(str(output_database_path))} '
                     )
 
                     logging.info(f'Creating BLAST database......')
@@ -195,7 +293,7 @@ def check_database(genome_file, idx_dir=None, search_type='blast'):
 
                 try:
                     mmseqs_createdb_cmd = (
-                        f'mmseqs createdb {genome_file} {mmseqs_database_dir}'
+                        f'mmseqs createdb {shlex.quote(str(genome_file))} {shlex.quote(str(mmseqs_database_dir))}'
                     )
                     subprocess.run(
                         mmseqs_createdb_cmd,
@@ -217,7 +315,7 @@ def check_database(genome_file, idx_dir=None, search_type='blast'):
                     # Create index for the MMseqs2 database
                     logging.info('Creating index for MMseqs2 database...')
                     mmseqs_createindex_cmd = (
-                        f'mmseqs createindex {mmseqs_database_dir} {mmseqs_database_dir}_tmp '
+                        f'mmseqs createindex {shlex.quote(str(mmseqs_database_dir))} {shlex.quote(str(mmseqs_database_dir))}_tmp '
                         f'--search-type 3'
                     )
 
@@ -255,7 +353,7 @@ def check_database(genome_file, idx_dir=None, search_type='blast'):
 
         if not os.path.isfile(fai_file):
 
-            faidx_cmd = f'samtools faidx {genome_file} -o {fai_file}'
+            faidx_cmd = f'samtools faidx {shlex.quote(str(genome_file))} -o {shlex.quote(str(fai_file))}'
             logging.info(f'Creating genome index with samtools......\n')
 
             try:
@@ -345,8 +443,8 @@ def separate_sequences(input_file, output_dir, continue_analysis=False, de_novo_
 
         if not de_novo_TE_anno:
             logging.info(
-                "TEtrimmer is modifying sequence names; any occurrence of '/', '-', ':', '...', '|' and empty spaces before '#' "
-                "will be converted to '_'.\n"
+                "TEtrimmer is modifying sequence names; any occurrence of '/', '-', ':', '...', '|', empty spaces and other "
+                "characters that are not letters, numbers, '_' or '.' before '#' will be converted to '_'.\n"
                 "You can find the original and modified names in the 'Sequence_name_mapping.txt' file in the output directory.\n"
             )
         else:
@@ -372,15 +470,7 @@ def separate_sequences(input_file, output_dir, continue_analysis=False, de_novo_
                 # after '#' is the seq_TE_type
                 if len(record.id.split('#')) > 1:
                     detected_pound = True
-                    sanitized_id = (
-                        record.id.split('#')[0]
-                        .replace('/', '_')
-                        .replace(' ', '_')
-                        .replace('-', '_')
-                        .replace(':', '_')
-                        .replace('...', '_')
-                        .replace('|', '_')
-                    )
+                    sanitized_id = sanitize_seq_name(record.id.split('#')[0])
                     te_type = record.id.split('#')[1]
 
                     # Normally SeqIO.parse only takes content before " " as record.id. Separate with " " to make
@@ -388,13 +478,7 @@ def separate_sequences(input_file, output_dir, continue_analysis=False, de_novo_
                     te_type = te_type.split(' ')[0]
 
                 else:
-                    sanitized_id = (
-                        record.id.replace('/', '_')
-                        .replace(' ', '_')
-                        .replace('-', '_')
-                        .replace(':', '_')
-                        .replace('...', '_')
-                    )
+                    sanitized_id = sanitize_seq_name(record.id)
                     te_type = 'Unknown'
                     # modify header to add #Unknown
                     record.id = f'{record.id}#{te_type}'
@@ -557,79 +641,135 @@ def merge_cons(
     cd_hit_est_final_merged,
     num_threads,
 ):
-    # Do first round of CD-HIT-EST
+    # Rank used to choose the sequence that represents a cluster: Perfect > Good > Reco_check > low copy
+    def evaluation_rank(seq):
+        info = sequence_info.get(seq)
+        if not info:
+            return None
+        evaluation = info['evaluation']
+        if evaluation == 'Perfect':
+            return 0
+        if evaluation == 'Good':
+            return 1
+        if evaluation == 'Reco_check':
+            return 2
+        if info['if_low_copy']:
+            return 3
+        return None
+
+    # Read the original consensus file. Sequence names do not contain the classification.
+    all_records = {}
+    record_order = []
+    for seq_record in SeqIO.parse(final_con_file, 'fasta'):
+        seq_id = seq_record.id.split('#')[0]
+        if seq_id not in all_records:
+            all_records[seq_id] = seq_record
+            record_order.append(seq_id)
+
+    def write_records(seq_ids, out_file):
+        seq_ids = set(seq_ids)
+        with open(out_file, 'w') as out_f:
+            for seq_id in record_order:
+                if seq_id in seq_ids:
+                    SeqIO.write(all_records[seq_id], out_f, 'fasta')
+        return out_file
+
     cd_hit_merge_output_round1 = os.path.join(
         classification_dir, 'TEtrimmer_consensus_merged_round1.fasta'
     )
-    cd_hit_merge_output_round1_clstr = f'{cd_hit_merge_output_round1}.clstr'
+
+    best_sequences = []  # Sequences kept by the first round
+    sequence_for_round2 = []  # Sequences in clusters without "Perfect", "Good", "Reco_check" or low copy sequences
 
     # Round 1 merge only requires that the alignment coverage for the shorter sequence is greater than 0.9
-    # and the similarity is greater than 0.9
-    cd_hit_est(
-        final_con_file,
-        cd_hit_merge_output_round1,
-        identity_thr=0.9,
-        aL=0,
-        aS=0.9,
-        s=0,
-        g=1,
-        thread=num_threads,
-    )
-
-    # clusters The key is cluster name, the values are sequence names in this cluster (list)
-    # detailed_clusters Key: cluster name, Value: list of tuples (sequence length, sequence name, percentage, seq direction)
-    clusters, detailed_clusters = parse_cd_hit_est_result(
-        cd_hit_merge_output_round1_clstr
-    )
-
-    # Check if sequences scored "Perfect" and "Good" are included in the cluster and choose the longest sequence
-    best_sequences = []  # Define list to store "Perfect" or "Good" sequence names
-
-    # Define list to store sequence in clusters that do not contain "Perfect" or "Good" sequences
-    sequence_for_round2 = []
-    for cluster_name, sequences in clusters.items():
-        perfect_sequences = []
-        good_sequences = []
-        reco_check_sequences = []
-        low_copy_sequences = []
-        best_seq = None
-
-        for seq in sequences:
-            if seq in sequence_info:
-                evaluation = sequence_info[seq]['evaluation']
-                length = sequence_info[seq]['length']
-                if_low_copy = sequence_info[seq]['if_low_copy']
-                if evaluation == 'Perfect':
-                    perfect_sequences.append((seq, length))
-                elif evaluation == 'Good':
-                    good_sequences.append((seq, length))
-                elif evaluation == 'Reco_check':
-                    reco_check_sequences.append((seq, length))
-                elif if_low_copy:
-                    low_copy_sequences.append((seq, length))
-
-        # Choose the longest "Perfect" sequence, if have Perfect
-        if perfect_sequences:
-            best_seq = max(perfect_sequences, key=lambda x: x[1])[0]
-        # If no "Perfect", choose the longest "Good" sequence
-        elif good_sequences:
-            best_seq = max(good_sequences, key=lambda x: x[1])[0]
-
-        elif reco_check_sequences:
-            best_seq = max(reco_check_sequences, key=lambda x: x[1])[0]
-
-        elif low_copy_sequences:
-            best_seq = max(low_copy_sequences, key=lambda x: x[1])[0]
-
-        if best_seq:
-            best_sequences.append(best_seq)
+    # and the similarity is greater than 0.9. All members of a cluster are contained in the cluster
+    # representative (the longest sequence), but they are not necessarily contained in the sequence chosen by
+    # evaluation. Therefore, after choosing the best evaluated sequence of each cluster, the other members are
+    # only removed when they are contained in a kept sequence. Members that are not (for example the longer
+    # autonomous element when a short "Perfect" solo-LTR was chosen) go through the same procedure again.
+    current_input = final_con_file
+    max_iterations = 10
+    for iteration in range(1, max_iterations + 1):
+        if iteration == 1:
+            round1_output = cd_hit_merge_output_round1
         else:
-            sequence_for_round2.extend(
-                clusters[cluster_name]
-            )  # extend() will create a flat list
+            round1_output = os.path.join(
+                classification_dir, f'TEtrimmer_consensus_merged_round1_iter{iteration}.fasta'
+            )
 
-    # Read the original consensus file
-    consensus_sequences = SeqIO.parse(final_con_file, 'fasta')
+        cd_hit_est(
+            current_input,
+            round1_output,
+            identity_thr=0.9,
+            aL=0,
+            aS=0.9,
+            s=0,
+            g=1,
+            thread=num_threads,
+        )
+
+        # clusters The key is cluster name, the values are sequence names in this cluster (list)
+        clusters, detailed_clusters = parse_cd_hit_est_result(f'{round1_output}.clstr')
+
+        leftover = []
+        longest_members = []
+        for cluster_name, sequences in clusters.items():
+            ranked = [
+                (evaluation_rank(seq), -len(all_records[seq].seq), seq)
+                for seq in sequences
+                if seq in all_records and evaluation_rank(seq) is not None
+            ]
+
+            if ranked:
+                # Best evaluation first, then the longest sequence
+                best_seq = min(ranked)[2]
+                best_sequences.append(best_seq)
+                others = [seq for seq in sequences if seq != best_seq and seq in all_records]
+                leftover.extend(others)
+                if others:
+                    longest = max(others, key=lambda seq: len(all_records[seq].seq))
+                    if len(all_records[longest].seq) > len(all_records[best_seq].seq):
+                        longest_members.append(longest)
+            else:
+                sequence_for_round2.extend(seq for seq in sequences if seq in all_records)
+
+        if not leftover:
+            break
+
+        # Find the leftover sequences that are not contained in any kept sequence
+        kept_file = write_records(
+            best_sequences, os.path.join(classification_dir, 'temp_consensus_round1_kept.fasta')
+        )
+        leftover_file = write_records(
+            leftover, os.path.join(classification_dir, 'temp_consensus_round1_leftover.fasta')
+        )
+        uncovered_file = os.path.join(classification_dir, 'temp_consensus_round1_uncovered.fasta')
+
+        uncovered_result = cd_hit_est_2d(
+            kept_file, leftover_file, uncovered_file, identity_thr=0.9, aS=0.9, thread=num_threads
+        )
+
+        if uncovered_result is None:
+            # cd-hit-est-2d is not available. Keep the longest member of each cluster in addition to the best
+            # evaluated sequence, which guarantees that no cluster member is lost.
+            best_sequences.extend(longest_members)
+            break
+
+        uncovered = [
+            seq_record.id.split('#')[0] for seq_record in SeqIO.parse(uncovered_file, 'fasta')
+        ]
+        uncovered = [seq for seq in uncovered if seq in all_records]
+
+        if not uncovered:
+            break
+
+        if iteration == max_iterations:
+            best_sequences.extend(uncovered)
+            break
+
+        current_input = write_records(
+            uncovered, os.path.join(classification_dir, f'temp_consensus_round1_input_iter{iteration + 1}.fasta')
+        )
 
     # Define temporary file to store "Perfect" "Good", "Reoc_check", and "Low_copy" sequences
     temp_consensus_round1 = os.path.join(
@@ -641,19 +781,8 @@ def merge_cons(
         classification_dir, 'temp_consensus_round2_input.fasta'
     )
 
-    # Write sequences to files
-    with (open(temp_consensus_round1, 'w') as high_quality_file,
-          open(temp_consensus_round2_input, 'w') as round2_file):
-        for seq_record in consensus_sequences:
-            # Sequence names in best_sequences and sequence_for_round2 do not contain classification
-            seq_id = seq_record.id.split('#')[0]
-
-            if seq_id in best_sequences:
-                # Append a tab and 'TEtrimmer' to the existing description
-                # seq_record.description += "\tTEtrimmer"
-                SeqIO.write(seq_record, high_quality_file, 'fasta')
-            elif seq_id in sequence_for_round2:
-                SeqIO.write(seq_record, round2_file, 'fasta')
+    write_records(best_sequences, temp_consensus_round1)
+    write_records(set(sequence_for_round2) - set(best_sequences), temp_consensus_round2_input)
 
     # Do second round of CD-HIT-EST based on temp_consensus_round2_input
     cd_hit_merge_output_round2 = os.path.join(
@@ -662,15 +791,19 @@ def merge_cons(
 
     # Round 2 merge requires that the alignment coverage for the long and short sequence are both greater than 0.8
     # and the similarity is greater than 0.85
-    cd_hit_est(
-        temp_consensus_round2_input,
-        cd_hit_merge_output_round2,
-        identity_thr=0.85,
-        aL=0.85,
-        aS=0.85,
-        s=0.85,
-        thread=num_threads,
-    )
+    if os.path.getsize(temp_consensus_round2_input) > 0:
+        cd_hit_est(
+            temp_consensus_round2_input,
+            cd_hit_merge_output_round2,
+            identity_thr=0.85,
+            aL=0.85,
+            aS=0.85,
+            s=0.85,
+            thread=num_threads,
+        )
+    else:
+        # Nothing left for the second round
+        open(cd_hit_merge_output_round2, 'w').close()
 
     # Combine the two files into a merged file
     with (open(temp_consensus_round1, 'r') as file1,
@@ -1076,7 +1209,13 @@ def compute_cluster_cov_weights(detailed_clusters_proof_anno, summary_sequence_i
 #####################################################################################################
 
 def analyze_sequence_helper(params):
-    return analyze_sequence(*params)
+    # Return (sequence name, error message). The error message is None when the worker finished normally.
+    seq_name = getattr(params[0], 'name', 'unknown')
+    try:
+        analyze_sequence(*params)
+        return seq_name, None
+    except Exception as e:
+        return seq_name, f'{type(e).__name__}: {e}\n{traceback.format_exc()}'
 
 def analyze_sequence(
     seq_obj,
@@ -1142,6 +1281,11 @@ def analyze_sequence(
     # Code block: Set different elongation number for different elements and do BLAST search
     #####################################################################################################
 
+    seq_name = seq_obj.get_seq_name()
+
+    # Becomes False as soon as a TEtrimmer consensus of this sequence is written to the consensus library
+    all_inner_need_check = True
+
     try:
         init_logging(loglevel=loglevel, logfile=logfile)
         # Get query fasta file path
@@ -1200,6 +1344,7 @@ def analyze_sequence(
             f'Error while running blast for sequence: {seq_name}. Main Error: {str(e)}. \n'
             f'Trace back content: {tb_content}\n'
         )
+        handle_sequence_failed(seq_obj, progress_file, final_con_file, 'blast', debug=debug)
         return
 
     #####################################################################################################
@@ -1328,20 +1473,8 @@ def analyze_sequence(
             return  # if BLAST hit number is smaller than 10, code will execute next FASTA file
 
     except Exception as e:
-        # Add sequence to skip if check low-copy module returns errors
-        handle_sequence_skipped(
-            seq_obj,
-            progress_file,
-            debug,
-            MSA_dir,
-            classification_dir,
-            skip_proof_dir=skipped_dir,
-        )
-
-        update_skip_and_need_check_cons_file(
-            seq_obj,
-            final_con_file
-        )
+        # Record the failure and keep the input sequence if the check low-copy module returns errors
+        handle_sequence_failed(seq_obj, progress_file, final_con_file, 'low_copy_check', debug=debug)
 
         with open(error_files, 'a') as f:
             # Return the traceback content as a string
@@ -1415,6 +1548,7 @@ def analyze_sequence(
             f'\nError while grouping MSA for sequence: {seq_name}. Error: {str(e)}\n'
         )
         logging.error('\n' + tb_content + '\n')
+        handle_sequence_failed(seq_obj, progress_file, final_con_file, 'msa_clustering', debug=debug)
         return
 
     #####################################################################################################
@@ -1502,7 +1636,11 @@ def analyze_sequence(
 
             all_inner_need_check = True
 
+            # True when the analysis of at least one cluster stopped with an error
+            cluster_failed = False
+
             for i in range(len(cluster_bed_files_list)):
+                consi_n_before = len(seq_obj.consi_obj_list)
                 try:
                     seq_not_skipped, accepted_evaluation  = find_boundary_and_crop(
                         cluster_bed_files_list[i],
@@ -1553,7 +1691,11 @@ def analyze_sequence(
                     )
 
                 except Exception:
-                    return
+                    # The error has been written to the error file by find_boundary_and_crop. Do not give up
+                    # the other clusters of this sequence; remove the unfinished consensus object.
+                    del seq_obj.consi_obj_list[consi_n_before:]
+                    cluster_failed = True
+                    continue
 
                 if  seq_not_skipped:
                     all_inner_skipped = False
@@ -1569,6 +1711,13 @@ def analyze_sequence(
             # When all the clustered sequences are skipped or all are evaluated as Need_check or Need_ext
             # writing the original input sequence into the TE consensus library.
             # Only check if input sequence is low copy element when all_inner_skipped is True
+
+            if cluster_failed and all_inner_need_check:
+                # At least one cluster failed and no cluster gave an accepted consensus sequence
+                handle_sequence_failed(seq_obj, progress_file, final_con_file, 'boundary', debug=debug)
+                if not debug:
+                    remove_files_with_start_pattern(MSA_dir, f'{seq_name}.fasta')
+                return
 
             if all_inner_skipped:
                 check_low_copy, blast_full_length_n, found_match, TE_aid_plot = (
@@ -1653,6 +1802,11 @@ def analyze_sequence(
             f'\nError during boundary finding and cropping for sequence: {seq_name}. Error: {str(e)}\n'
         )
         logging.error(tb_content + '\n')
+
+        # Only write the input sequence when no consensus sequence of this input is in the library
+        handle_sequence_failed(
+            seq_obj, progress_file, final_con_file, 'boundary', write_input=all_inner_need_check, debug=debug
+        )
 
         # To reduce the file number, delete the files generated by the sequence with error happened
         if compress_output:

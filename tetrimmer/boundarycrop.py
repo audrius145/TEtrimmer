@@ -830,6 +830,17 @@ def find_boundary_and_crop(
 
     extral_extension = 1
 
+    # Keep the best round. A later clustering/extension round only replaces an earlier one when it does not
+    # evaluate worse, and a failure in a later round falls back to the earlier result instead of discarding it.
+    evaluation_rank = {'Perfect': 3, 'Good': 2, 'Reco_check': 1, 'Need_check': 0}
+    prev_msa_result = None
+    chosen_msa_result = None
+
+    def log_round_fallback(reason):
+        logging.warning(
+            f'{seq_name}: {reason} in a later clustering/extension round; the result of the previous round is kept.'
+        )
+
     while msa_loop_n <= 2 or extral_extension <= 2:
         # TEtrimmer will do the second round clustering and extension. The MSA has been extensively extended during
         # the first time of loop, reduce the max_extension to 2000 for the second round, which can prevent to generate
@@ -878,6 +889,10 @@ def find_boundary_and_crop(
                 f"\nFind boundary bed_file reading failed for {seq_name} with error:\n{e}"
             )
 
+            if prev_msa_result is not None:
+                log_round_fallback('BED file reading failed')
+                chosen_msa_result = prev_msa_result
+                break
             raise Exception from e
 
         #####################################################################################################
@@ -925,6 +940,10 @@ def find_boundary_and_crop(
                 f.write(f'\nMSA extension failed for {seq_name} with error:\n{e}')
                 f.write('\n' + tb_content + '\n\n')
             logging.error(f'\nMSA extension failed for {seq_name} with error:\n{e}\n{tb_content}\n')
+            if prev_msa_result is not None:
+                log_round_fallback('MSA extension failed')
+                chosen_msa_result = prev_msa_result
+                break
             raise Exception from e
 
         try:
@@ -963,6 +982,11 @@ def find_boundary_and_crop(
             # Check if final_msa_result returned 'False', indicating an error or specific condition
             if not final_msa_result:
                 # Handle the error or specific condition
+                if prev_msa_result is not None:
+                    log_round_fallback('boundary definition returned no result')
+                    chosen_msa_result = prev_msa_result
+                    break
+                seq_obj.consi_obj_list.remove(consi_obj)
                 return False, False
             else:
                 # Unpack the returned values if the function executed normally
@@ -987,7 +1011,26 @@ def find_boundary_and_crop(
                 f.write(f'Boundary definition error {seq_name}\n')
                 f.write('\n' + tb_content + '\n\n')
             logging.error(f'\nBoundary definition failed for {seq_name} with error:\n{e}\n{tb_content}\n')
+            if prev_msa_result is not None:
+                log_round_fallback('Boundary definition failed')
+                chosen_msa_result = prev_msa_result
+                break
             raise Exception from e
+
+        # Compare with the previous round and keep the better evaluated result
+        if (
+            prev_msa_result is not None
+            and evaluation_rank.get(evaluation_level, 0) < evaluation_rank.get(prev_msa_result[-1], 0)
+        ):
+            logging.info(
+                f'{seq_name}: round evaluated as {evaluation_level} is worse than the previous round '
+                f'({prev_msa_result[-1]}); the previous round is kept.'
+            )
+            chosen_msa_result = prev_msa_result
+            break
+
+        prev_msa_result = final_msa_result
+        chosen_msa_result = final_msa_result
 
         #####################################################################################################
         # Code block: Check the consistency of the final MSA
@@ -1056,12 +1099,29 @@ def find_boundary_and_crop(
                 f.write('\n' + tb_content + '\n\n')
             logging.error(
                 f'\nBoundary definition clustering failed for {seq_name} with error:\n{e}\n{tb_content}\n')
-            raise Exception from e
+            # The current round already produced a valid result; use it rather than losing the sequence
+            logging.warning(f'{seq_name}: MSA re-clustering failed; the result of the current round is used.')
+            break
 
         msa_loop_n += 1
 
         # Use smaller extension step for the next round extension
         # ex_step_size = 700
+
+    # Use the result of the chosen round for all downstream steps
+    (
+        bed_out_flank_file,
+        cropped_boundary_MSA,
+        bed_fasta_mafft_boundary_crop_for_select,
+        found_match_crop,
+        bed_fasta_mafft_with_gap,
+        column_mapping_initial,
+        blast_cov_list,
+        final_start,
+        final_end,
+        MSA_length,
+        evaluation_level
+    ) = chosen_msa_result
 
     #####################################################################################################
     # Code block: Check if the final MSA contains too many instances of the ambiguous letter "N"
@@ -1078,6 +1138,7 @@ def find_boundary_and_crop(
         # Check if the proportion is greater than 40%
         # If 40% of this consensus sequence is "N", stop analysis for this MSA
         if n_proportion > 0.4:
+            seq_obj.consi_obj_list.remove(consi_obj)
             return False, False
 
         #####################################################################################################
@@ -1231,7 +1292,7 @@ def find_boundary_and_crop(
         # Define the threshold use for cropping end by similarity to make sure the ends of the MSA are not totally removed
         # because the boundary of the MSA has been defined.
         start_pro_mean, end_pro_mean = define_crop_end_simi_thr(
-            bed_fasta_mafft_gap_sim_final_start_to_end
+            bed_fasta_mafft_gap_sim_final_start_to_end, window_size=crop_end_win
         )
 
         if start_pro_mean < crop_end_win * 0.8:
@@ -1250,7 +1311,7 @@ def find_boundary_and_crop(
         bed_fasta_mafft_gap_sim_final_start_to_end_left_obj = CropEnd(
             bed_fasta_mafft_gap_sim_final_start_to_end,
             threshold=start_pro_mean,
-            window_size=40,
+            window_size=crop_end_win,
             crop_l=True,
             crop_r=False,
         )
@@ -1263,7 +1324,7 @@ def find_boundary_and_crop(
         bed_fasta_mafft_gap_sim_final_start_to_end_right_obj = CropEnd(
             bed_fasta_mafft_gap_sim_final_start_to_end_left,  # Crop right based on the result of left cropping
             threshold=end_pro_mean,
-            window_size=40,
+            window_size=crop_end_win,
             crop_l=False,
             crop_r=True,
         )
@@ -1840,7 +1901,8 @@ def find_boundary_and_crop(
             f.write(f'\nPlot merging to PDF failed for {seq_name} with error:\n{e}')
             f.write('\n' + tb_content + '\n\n')
         logging.error(f'\nPlot merging to PDF failed for {seq_name} with error:\n{e}\n{tb_content}\n')
-        raise Exception from e
+        # The report PDF is only used for manual inspection. Continue without it.
+        merged_pdf_path = None
 
     #####################################################################################################
     # Code block: Create directories
@@ -2071,15 +2133,17 @@ def find_boundary_and_crop(
         # extension function in the final GUI.
         # For example: change 1(+) to scaffold_1:23256-24757(+)
         # The new header will allow the "Extend" function button in the TEtrimmerGUI
+        # When the MSAs were reverse complemented (PFAM domains on the minus strand), the strand written
+        # into the headers has to be flipped as well.
         cropped_boundary_MSA_nm = modify_fasta_headers(
-            bed_out_flank_file, cropped_boundary_MSA
+            bed_out_flank_file, cropped_boundary_MSA, flip_strand=reverse_complement
         )
         bed_fasta_mafft_boundary_crop_for_select_nm = modify_fasta_headers(
-            bed_out_flank_file, bed_fasta_mafft_boundary_crop_for_select
+            bed_out_flank_file, bed_fasta_mafft_boundary_crop_for_select, flip_strand=reverse_complement
         )
 
         bed_fasta_mafft_with_gap_nm = modify_fasta_headers(
-            bed_out_flank_file, bed_fasta_mafft_with_gap
+            bed_out_flank_file, bed_fasta_mafft_with_gap, flip_strand=reverse_complement
         )
 
         # Map evaluations to their respective destination directories

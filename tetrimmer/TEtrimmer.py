@@ -4,6 +4,7 @@ import json
 import logging
 import os
 import shutil
+import sys
 import traceback
 import pandas as pd
 import warnings
@@ -241,6 +242,14 @@ TEtrimmer_version = "1.7.4"
     'also increase the running time. Default: 5',
 )
 @click.option(
+    '--blast_task',
+    default='dc-megablast',
+    type=click.Choice(['dc-megablast', 'blastn', 'megablast']),
+    help='blastn task used for all genome searches. "megablast" is the fastest but only finds highly similar '
+    'copies (this was the behaviour of TEtrimmer <= 1.7.4). "dc-megablast" also finds diverged copies. '
+    '"blastn" is the most sensitive and the slowest. Default: dc-megablast',
+)
+@click.option(
     '--ext_thr',
     type=float,
     help='The threshold to call “N” at a position. For example, if the most conserved nucleotide in a MSA column'
@@ -427,6 +436,7 @@ def main(
     min_seq_num,
     max_cluster_num,
     cons_thr,
+    blast_task,
     ext_thr,
     ext_step,
     max_ext,
@@ -577,6 +587,17 @@ def main(
     if top_msa_lines is None:
         top_msa_lines = default_values.get('top_msa_lines')
 
+    # top_msa_lines can not be greater than max_msa_lines
+    if top_msa_lines > max_msa_lines:
+        logging.warning(
+            f'--top_msa_lines ({top_msa_lines}) is greater than --max_msa_lines ({max_msa_lines}). '
+            f'--top_msa_lines is set to {max_msa_lines}.'
+        )
+        top_msa_lines = max_msa_lines
+
+    # The BLAST task is read by functions.blast() in the main and in all worker processes
+    os.environ['TETRIMMER_BLAST_TASK'] = blast_task
+
     if min_seq_num is None:
         min_seq_num = default_values.get('min_seq_num')
         if min_seq_num < 10:
@@ -635,6 +656,7 @@ def main(
         "min_seq_num": min_seq_num,
         "max_cluster_num": max_cluster_num,
         "cons_thr": cons_thr,
+        "blast_task": blast_task,
         "ext_thr": ext_thr,
         "ext_step": ext_step,
         "max_ext": max_ext,
@@ -720,8 +742,9 @@ def main(
             decompressed_genome_file,
             plot_skip,
         )
-    except Exception:
-        return
+    except Exception as e:
+        logging.error(f'TEtrimmer could not prepare the output directory and databases: {e}')
+        sys.exit(1)
 
     #####################################################################################################
     # Code block: Remove duplications in input file if required, generate single FASTA file and check BLAST database
@@ -764,7 +787,7 @@ def main(
                     logging.error(
                         f'Failed to generate TE consensus library with RepeatModeler2.'
                     )
-                    return
+                    sys.exit(1)
 
     # Generate single files when continue_analysis is false
     if not continue_analysis:
@@ -787,7 +810,7 @@ def main(
                 logging.error(
                     f'Failed to generate TE consensus library with RepeatModeler2.'
                 )
-                return
+                sys.exit(1)
 
         # When --curatedlib is not None, check if the provided file exist.
         if curatedlib is not None:
@@ -962,7 +985,21 @@ def main(
             )
 
             # Filter out already complete sequences
-            seq_list = [seq for seq in seq_list if seq.name not in complete_sequences]
+            complete_sequences_set = set(complete_sequences)
+            seq_list = [seq for seq in seq_list if seq.name not in complete_sequences_set]
+
+            # Sequences that were being analysed when the previous run stopped can already have consensus
+            # sequences in the library. They are analysed again, remove the old entries.
+            removed_unfinished_n = analyze.remove_unfinished_consensus(
+                [final_con_file, final_con_file_no_low_copy, final_unknown_con_file, final_classified_con_file],
+                [seq.name for seq in seq_list],
+                complete_sequences_set,
+            )
+            if removed_unfinished_n > 0:
+                logging.warning(
+                    f'{removed_unfinished_n} consensus entries of sequences that were not finished in the '
+                    f'previous run were removed. These sequences are analysed again.'
+                )
             logging.warning(
                 f'{len(complete_sequences)} sequences have been processed previously.'
             )
@@ -1043,8 +1080,40 @@ def main(
     ]
 
     # Using a ProcessPoolExecutor to run the function in parallel
+    worker_error_n = 0
+    pool_broken = False
     with concurrent.futures.ProcessPoolExecutor(max_workers=num_threads) as executor:
-        executor.map(analyze.analyze_sequence_helper, analyze_sequence_params)
+        future_to_seq = {
+            executor.submit(analyze.analyze_sequence_helper, params): params[0].name
+            for params in analyze_sequence_params
+        }
+        # Collect the result of every worker, otherwise worker crashes pass unnoticed
+        for future in concurrent.futures.as_completed(future_to_seq):
+            future_seq_name = future_to_seq[future]
+            try:
+                _finished_name, worker_error = future.result()
+            except concurrent.futures.process.BrokenProcessPool as e:
+                pool_broken = True
+                worker_error = (
+                    f'A worker process was terminated abruptly (for example killed by the system because of '
+                    f'insufficient memory): {e}'
+                )
+            except Exception as e:
+                worker_error = f'{type(e).__name__}: {e}'
+
+            if worker_error is not None:
+                worker_error_n += 1
+                # Do not flood the log when the whole pool is broken
+                if not pool_broken or worker_error_n <= 3:
+                    logging.error(f'Unhandled error while analysing {future_seq_name}:\n{worker_error}\n')
+                with open(error_files, 'a') as f:
+                    f.write(f'\nUnhandled error while analysing {future_seq_name}:\n{worker_error}\n')
+
+    if pool_broken:
+        logging.error(
+            f'The worker pool stopped before all sequences were analysed ({worker_error_n} sequences affected). '
+            f'Reduce --num_threads or provide more memory and restart with --continue_analysis.\n'
+        )
 
     #####################################################################################################
     # Code block: Check if all sequences are finished
@@ -1057,6 +1126,18 @@ def main(
 
     # Calculate the total count
     processed_count = len(completed_sequence)
+
+    try:
+        failed_count = analyze.count_failed_sequences(progress_file)
+    except Exception:
+        failed_count = 0
+
+    if failed_count > 0:
+        logging.warning(
+            f"\nThe analysis of {failed_count} sequences failed (status 'failed_<stage>' in summary.txt). The "
+            f"input sequences were written to the consensus library with the tag 'Not_curated'. You can find "
+            f"the reasons in the 'error_file.txt' in the 'Multiple_sequence_alignment' directory.\n"
+        )
 
     if processed_count == single_fasta_n:
         logging.info(
@@ -1152,8 +1233,8 @@ def main(
     # Code block: Read sequence information from the Summary.txt file
     #####################################################################################################
     try:
-        # Read progress file
-        progress_df = pd.read_csv(progress_file)
+        # Read progress file. Sequence names are read as plain strings.
+        progress_df = pd.read_csv(progress_file, converters={'input_name': str, 'output_name': str})
 
         # Create a dictionary with sequence names as keys
         summary_sequence_info = {}
@@ -1346,7 +1427,7 @@ def main(
         progress_df['cluster'] = new_clusters.fillna(progress_df['cluster'])
 
         new_clusters_identity = progress_df['output_name'].map(cluster_identity_map)
-        progress_df['cluster_identity'] = new_clusters_identity.fillna(progress_df['cluster'])
+        progress_df['cluster_identity'] = new_clusters_identity.fillna(progress_df['cluster_identity'])
 
         progress_df.to_csv(progress_file, index=False)
 
@@ -1441,7 +1522,7 @@ def main(
         final=True,
     )
     logging.info(
-        f'TEtrimmer analysis finished at {start_time.strftime("%Y-%m-%d %H:%M:%S")}.'
+        f'TEtrimmer analysis finished at {datetime.now().strftime("%Y-%m-%d %H:%M:%S")}.'
     )
     logging.info(f'TEtrimmer runtime was {duration_without_microseconds}.')
 

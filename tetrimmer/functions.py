@@ -3,6 +3,7 @@ import os
 import os.path
 import random
 import shutil
+import shlex
 import subprocess
 import traceback
 import warnings
@@ -26,7 +27,8 @@ from PyPDF2 import PdfMerger, PdfReader, PdfWriter
 warnings.filterwarnings('ignore', category=BiopythonDeprecationWarning)
 
 def decompress_gzip(file_path):
-    decompressed_file = file_path.rstrip('.gz')
+    # str.rstrip strips a character set, not a suffix ('asm.seg.gz' -> 'asm.se')
+    decompressed_file = file_path[:-3] if file_path.endswith('.gz') else f'{file_path}.decompressed'
     with gzip.open(file_path, 'rt') as f_in, open(decompressed_file, 'w') as f_out:
         shutil.copyfileobj(f_in, f_out)
     return decompressed_file
@@ -177,65 +179,70 @@ def check_start_and_end_patterns(
         else None
     )
 
-    start_matched = end_matched = True
+    start_matched = end_matched = False
     start_matched_pattern = 'NaN'
     end_matchec_pattern = 'NaN'
 
+    # Exact position check: any of the patterns may match
     if start_patterns is not None:
+        start_matched_pattern = False
         for start_pattern in start_patterns:
             if consensus_seq[start: start + len(start_pattern)] == list(start_pattern):
+                start_matched = True
                 start_matched_pattern = start_pattern
                 break
-            else:
-                start_matched = False
-                start_matched_pattern = False
-    else:
-        start_matched = False
 
     if end_patterns is not None:
+        end_matchec_pattern = False
         for end_pattern in end_patterns:
-            if consensus_seq[end - len(end_pattern): end] == list(end_pattern):
+            if end - len(end_pattern) >= 0 and consensus_seq[end - len(end_pattern): end] == list(end_pattern):
+                end_matched = True
                 end_matchec_pattern = end_pattern
                 break
-            else:
-                end_matched = False
-                end_matchec_pattern = False
-    else:
-        end_matched = False
 
     if sliding_win_check:
-        # If exact position matching fails, try sliding window approach
+        # If exact position matching fails, search every pattern in the +-15 window and take the
+        # occurrence closest to the original boundary (ties: earlier pattern in the list wins)
         if not start_matched and start_patterns is not None:
+            win_start = max(0, start - 15)
+            start_window = consensus_seq[win_start: start + 15]
+            best = None
             for start_pattern in start_patterns:
-                start_window = consensus_seq[max(0, start - 15) : start + 15]
                 for i in range(len(start_window) - len(start_pattern) + 1):
-                    if start_window[i : i + len(start_pattern)] == list(start_pattern):
-                        # renew start position, for helitron 'A' is not the right left boundary
-                        if check_helitron and list(start_pattern)[0] == 'A':
-                            start = max(0, start - 15) + i + 1
-                        else:
-                            start = max(0, start - 15) + i
-                        # Covert start_matched to True when find pattern in the sliding window
-                        start_matched = True
-                        start_matched_pattern = start_pattern
-                        break
-                break
+                    if start_window[i: i + len(start_pattern)] == list(start_pattern):
+                        distance = abs(win_start + i - start)
+                        if best is None or distance < best[0]:
+                            best = (distance, win_start + i, start_pattern)
+            if best is not None:
+                _, new_start, start_pattern = best
+                # renew start position, for helitron 'A' is not the right left boundary
+                if check_helitron and start_pattern[0] == 'A':
+                    start = new_start + 1
+                else:
+                    start = new_start
+                start_matched = True
+                start_matched_pattern = start_pattern
 
         if not end_matched and end_patterns is not None:
+            win_start = max(0, end - 15)
+            end_window = consensus_seq[win_start: end + 15]
+            best = None
             for end_pattern in end_patterns:
-                end_window = consensus_seq[max(0, end - 15) : end + 15]
-                for i in reversed(range(len(end_window) - len(end_pattern) + 1)):
-                    if end_window[i : i + len(end_pattern)] == list(end_pattern):
-                        # renew end position, for helitron 'T' is not the correct right boundary
-                        if check_helitron and list(end_pattern)[-1]== 'T':
-                            end = max(0, end - 15) + i + len(end_pattern) - 1
-                        else:
-                            end = max(0, end - 15) + i + len(end_pattern)
-                        # Covert end_matched to True when find pattern in the sliding window
-                        end_matched = True
-                        end_matchec_pattern = end_pattern
-                        break
-                break
+                for i in range(len(end_window) - len(end_pattern) + 1):
+                    if end_window[i: i + len(end_pattern)] == list(end_pattern):
+                        new_end = win_start + i + len(end_pattern)
+                        distance = abs(new_end - end)
+                        if best is None or distance < best[0]:
+                            best = (distance, new_end, end_pattern)
+            if best is not None:
+                _, new_end, end_pattern = best
+                # renew end position, for helitron 'T' is not the correct right boundary
+                if check_helitron and end_pattern[-1] == 'T':
+                    end = new_end - 1
+                else:
+                    end = new_end
+                end_matched = True
+                end_matchec_pattern = end_pattern
     # start_matched_pattern could be 'NaN' or the pattern
     return start_matched, end_matched, start_matched_pattern, end_matchec_pattern, start, end
 
@@ -256,7 +263,7 @@ def blast(
     output_dir,
     min_length=150,
     search_type='blast',
-    task='blastn',
+    task=None,
     seq_obj=None,
     blast_qcov_hsp_perc=15,
     evalue='1e-40',
@@ -272,7 +279,8 @@ def blast(
     :param seq_file: str, path to input FASTA file
     :param output_dir: str, prefix for output files
     :param min_length: int, minimum alignment length. Default: 150
-    :param task: str, BLAST task type ("blastn", "dc-megablast", etc.). Default: "blastn"
+    :param task: str, BLAST task type ("blastn", "dc-megablast", "megablast"). Default: value of the
+    TETRIMMER_BLAST_TASK environment variable (set by --blast_task), otherwise "dc-megablast"
     :param seq_obj: object (optional), sequence object to update with BLAST hits
     :return: tuple, output BED file name and BLAST hit count for each sequence
     """
@@ -294,21 +302,23 @@ def blast(
         raise Exception
 
     if search_type == 'blast':
-        # Modify the blast command to include the specified task
-        blast_cmd = (
-            f'blastn -max_target_seqs 10000 -query {input_file} -db {blast_database_path} '
-            f'-outfmt "6 qseqid sseqid pident length mismatch gapopen qstart qend sstart send sstrand evalue qcovhsp" '
-            f'-evalue {evalue} -qcov_hsp_perc {blast_qcov_hsp_perc} | '
-            f'awk -v ml={min_length} \'BEGIN{{OFS="\\t"}} $4 > ml {{print $0}}\' > {blast_out_file}'
-        )
+        if task is None:
+            task = os.environ.get('TETRIMMER_BLAST_TASK', 'dc-megablast')
+
+        # Run blastn directly (no shell pipe) so that a blastn failure is not masked by the exit
+        # status of a downstream awk, and a timeout kills blastn itself.
+        blast_raw_file = f'{blast_out_file}.raw'
+        blast_cmd = [
+            'blastn', '-task', str(task), '-max_target_seqs', '10000',
+            '-query', input_file, '-db', blast_database_path,
+            '-outfmt', '6 qseqid sseqid pident length mismatch gapopen qstart qend sstart send sstrand evalue qcovhsp',
+            '-evalue', str(evalue), '-qcov_hsp_perc', str(blast_qcov_hsp_perc),
+            '-out', blast_raw_file,
+        ]
 
         try:
-            #logging.info(f'Running BLAST for {input_file_n}')
-            #logging.info(f'BLAST command: {blast_cmd}')
-
             subprocess.run(
                 blast_cmd,
-                shell=True,
                 check=True,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
@@ -324,16 +334,28 @@ def blast(
 
         except subprocess.CalledProcessError as e:
             logging.error(f'\nBLAST failed for {input_file_n} with error code {e.returncode}\n{e.stdout}\n{e.stderr}\n')
+            if os.path.exists(blast_raw_file):
+                os.remove(blast_raw_file)
             raise Exception from e
 
         except subprocess.TimeoutExpired as e:
             logging.error(f"BLAST execution timed out after {max_run_time} seconds for {os.path.basename(input_file)}!")
+            if os.path.exists(blast_raw_file):
+                os.remove(blast_raw_file)
             raise e
+
+        # Keep hits with alignment length greater than min_length
+        with open(blast_raw_file) as raw_f, open(blast_out_file, 'w') as out_f:
+            for line in raw_f:
+                fields = line.split('\t')
+                if len(fields) > 3 and float(fields[3]) > float(min_length):
+                    out_f.write(line)
+        os.remove(blast_raw_file)
 
     elif search_type == 'mmseqs':
         # MMseqs2 search
         mmseqs_cmd = (
-            f'mmseqs easy-search {seq_file} {mmseqs_database_dir} {blast_out_file} {blast_out_file}_tmp --search-type 3 '
+            f'mmseqs easy-search {shlex.quote(str(seq_file))} {shlex.quote(str(mmseqs_database_dir))} {shlex.quote(str(blast_out_file))} {shlex.quote(str(blast_out_file))}_tmp --search-type 3 '
             f'--min-seq-id 0.6 --format-output "query,target,pident,alnlen,mismatch,qstart,qend,tstart,tend,evalue,qcov" '
             f'--cov-mode 4 -c 0.5 --e-profile 1e-40 --threads 1 --min-aln-len {min_length}'
         )
@@ -364,31 +386,28 @@ def blast(
         # add $4 alignment length
         bed_out_file = os.path.join(output_dir, f'{os.path.basename(input_file)}.b.bed')
 
-        if search_type == 'blast':
-            bed_cmd = (
-                f'awk \'BEGIN{{OFS="\\t"; counter=0}} !/^#/ {{counter+=1; '
-                f'if ($11~/plus/){{print $2, $9, $10, counter, $3, "+", $4, $1, $7, $8}} '
-                f'else {{print $2, $10, $9, counter, $3, "-", $4, $1, $7, $8}}}}\' < {blast_out_file} > {bed_out_file}'
-            )
-        elif search_type == 'mmseqs':
-            bed_cmd = (
-                f'awk \'BEGIN{{OFS="\\t"; counter=0}} !/^#/ {{counter+=1; '
-                f'if ($7>$6){{print $2, $8, $9, counter, $3, "+", $4, $1}} '
-                f'else {{print $2, $8, $9, counter, $3, "-", $4, $1}}}}\' < {blast_out_file} > {bed_out_file}'
-            )
+        # BLAST/MMseqs2 coordinates are 1-based inclusive, BED is 0-based half-open: start = lower - 1
         try:
-            subprocess.run(
-                bed_cmd,
-                shell=True,
-                check=True,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
-            )
-
-        except subprocess.CalledProcessError as e:
-            logging.error(
-                f'\nBLAST to BED file conversion failed for {input_file_n} with error code {e.returncode}\n{e.stdout}\n{e.stderr}\n')
+            with open(blast_out_file) as blast_f, open(bed_out_file, 'w') as bed_f:
+                counter = 0
+                for line in blast_f:
+                    if line.startswith('#'):
+                        continue
+                    f = line.rstrip('\n').split('\t')
+                    counter += 1
+                    if search_type == 'blast':
+                        s_start, s_end = int(f[8]), int(f[9])
+                        strand = '+' if 'plus' in f[10] else '-'
+                        out = [f[1], str(min(s_start, s_end) - 1), str(max(s_start, s_end)), str(counter),
+                               f[2], strand, f[3], f[0], f[6], f[7]]
+                    else:
+                        t_start, t_end = int(f[7]), int(f[8])
+                        strand = '+' if t_end >= t_start else '-'
+                        out = [f[1], str(min(t_start, t_end) - 1), str(max(t_start, t_end)), str(counter),
+                               f[2], strand, f[3], f[0]]
+                    bed_f.write('\t'.join(out) + '\n')
+        except Exception as e:
+            logging.error(f'\nBLAST to BED file conversion failed for {input_file_n}: {e}\n')
             raise Exception from e
 
         # Append BLAST hit number to sequence object when seq_obj is provided
@@ -413,7 +432,7 @@ def check_bed_uniqueness(output_dir, bed_file):
 
     unique_entries = []
     for entry in entries:
-        key = ''.join(entry[:3])
+        key = tuple(entry[:3])
         if key not in unique_keys:
             unique_keys.add(key)
             unique_entries.append(entry)
@@ -468,9 +487,7 @@ def process_lines(input_file, output_dir, threshold=100, top_longest_lines_count
     """
     # check if top_longest_lines_count is equal or smaller than threshold.
     if top_longest_lines_count > threshold:
-        raise ValueError(
-            'top_longest_lines must be equal to or smaller than threshold.'
-        )
+        top_longest_lines_count = threshold
     lines = read_bed_file(input_file)
     lines = remove_duplicates(lines)
     bed_out_filter_file = os.path.join(
@@ -575,7 +592,7 @@ def extract_fasta(
         raise Exception
 
     # Construct the command to extend the BED file
-    bed_cmd = f'bedtools slop -s -i {input_file} -g {genome_file}.length -l {left_ex} -r {right_ex} > {bed_out_flank_file_dup}'
+    bed_cmd = f'bedtools slop -s -i {shlex.quote(str(input_file))} -g {shlex.quote(str(genome_file) + ".length")} -l {left_ex} -r {right_ex} > {shlex.quote(str(bed_out_flank_file_dup))}'
 
     try:
         #logging.info(f'Running bedtools slop for {input_file_n}')
@@ -607,9 +624,9 @@ def extract_fasta(
     bed_out_flank_file = check_bed_uniqueness(output_dir, bed_out_flank_file_dup)
 
     if nameonly:
-        fasta_cmd = f'bedtools getfasta -s -nameOnly -fi {genome_file} -fo {fasta_out_flank_file} -bed {bed_out_flank_file}'
+        fasta_cmd = f'bedtools getfasta -s -nameOnly -fi {shlex.quote(str(genome_file))} -fo {shlex.quote(str(fasta_out_flank_file))} -bed {shlex.quote(str(bed_out_flank_file))}'
     else:
-        fasta_cmd = f'bedtools getfasta -s -fi {genome_file} -fo {fasta_out_flank_file} -bed {bed_out_flank_file}'
+        fasta_cmd = f'bedtools getfasta -s -fi {shlex.quote(str(genome_file))} -fo {shlex.quote(str(fasta_out_flank_file))} -bed {shlex.quote(str(bed_out_flank_file))}'
 
     try:
         subprocess.run(
@@ -634,8 +651,8 @@ def extract_fasta(
 
     # Use awk to remove letters other than: A G C T a g c t
     fasta_nucleotide_clean = (
-        f'awk \'/^>/ {{print}} !/^>/ {{gsub(/[^AGCTagct]/, ""); print}}\' {fasta_out_flank_file}'
-        f' > {fasta_out_flank_file_nucleotide_clean}'
+        f'awk \'/^>/ {{print}} !/^>/ {{gsub(/[^AGCTagct]/, ""); print}}\' {shlex.quote(str(fasta_out_flank_file))}'
+        f' > {shlex.quote(str(fasta_out_flank_file_nucleotide_clean))}'
     )
     try:
         subprocess.run(
@@ -1943,6 +1960,56 @@ def cd_hit_est(
         raise Exception from err
 
 
+def cd_hit_est_2d(db_file, query_file, output_file, identity_thr=0.9, aS=0.9, thread=1):
+    """
+    Compare query_file against db_file with cd-hit-est-2d. The output file contains the query sequences that
+    are NOT contained in a db sequence. A query sequence is removed only when a db sequence of at least the
+    same length is found and at least <aS> of the query sequence is aligned with identity >= <identity_thr>.
+
+    :return: output_file, or None when cd-hit-est-2d is not installed
+    """
+    command = [
+        'cd-hit-est-2d',
+        '-i', db_file,
+        '-i2', query_file,
+        '-o', output_file,
+        '-c', str(identity_thr),
+        '-n', '8',
+        '-G', '0',
+        '-aL', '0',
+        '-aS', str(aS),
+        '-M', '0',
+        '-T', str(thread),
+        '-l', '30',
+        '-d', '0',
+        '-g', '1'
+    ]
+
+    try:
+        subprocess.run(
+            command,
+            check=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+
+    except FileNotFoundError:
+        logging.warning(
+            "'cd-hit-est-2d' command not found. It is part of the cd-hit package and is used for the final "
+            "consensus library de-duplication.\n"
+        )
+        return None
+
+    except subprocess.CalledProcessError as err:
+        logging.error(
+            f'\ncd-hit-est-2d failed for {os.path.basename(query_file)} with error code {err.returncode}\n{err.stdout}\n{err.stderr}\n'
+        )
+        raise Exception from err
+
+    return output_file
+
+
 def parse_cd_hit_est_result(input_file):
     clusters = {}  # The key is cluster name, the values are sequence names in this cluster (list)
     detailed_clusters = {}  # Key: cluster name, Value: list of tuples (sequence length, sequence name, percentage, seq direction)
@@ -2126,7 +2193,8 @@ def repeatmasker_output_classify(
     # error_bad_lines=False to skip errors
     try:
         df = pd.read_csv(
-            repeatmasker_out, sep=r'\s+', header=None, skiprows=3, usecols=range(15)
+            repeatmasker_out, sep=r'\s+', header=None, skiprows=3, usecols=range(15),
+            converters={4: str}
         )
     except pandas.errors.EmptyDataError:
         return False
@@ -2139,6 +2207,7 @@ def repeatmasker_output_classify(
             on_bad_lines='skip',
             engine='python',
             usecols=range(15),
+            converters={4: str},
         )
 
     # Rename columns for easier referencing
@@ -2186,8 +2255,8 @@ def repeatmasker_output_classify(
     # Convert max_cov_len_df to a dictionary for faster look-up
     max_cov_dict = max_cov_len_df.set_index('query_name')['cov_len'].to_dict()
 
-    # Read progress file
-    progress_df = pd.read_csv(progress_file)
+    # Read progress file. Sequence names are read as plain strings.
+    progress_df = pd.read_csv(progress_file, converters={'input_name': str, 'output_name': str})
 
     # Dictionary to store consensus_name and its reclassified_type
     reclassified_dict = {}
@@ -2201,7 +2270,11 @@ def repeatmasker_output_classify(
         # Check if consensus_name exists in max_cov_dict and compute the ratio
         if consensus_name in max_cov_dict:
             cov_len = max_cov_dict[consensus_name]
-            ratio = int(cov_len) / int(cons_length)
+            try:
+                ratio = int(cov_len) / int(cons_length)
+            except (ValueError, TypeError, ZeroDivisionError):
+                # No valid output length (for example a skipped sequence)
+                continue
 
             # Check if ratio meets the threshold
             if ratio >= min_cov and 'Unknown' in cons_type:
@@ -2979,10 +3052,16 @@ def run_repeatmodeler(genome_fasta, outdir, threads, continue_analysis=False):
 
 
 def check_terminal_repeat(
-    input_file, output_dir, teaid_blast_out=None, TIR_adj=2000, LTR_adj=3000
+    input_file, output_dir, teaid_blast_out=None, TIR_adj=2000, LTR_adj=3000, anchor_ends=False
 ):
     """
     output_dir: used to store self-BLAST database
+    anchor_ends: False (default) is for consensus sequences that still carry extension flanks; the repeat
+    pair must span at least "sequence length - TIR_adj/LTR_adj". True is for sequences without deliberate
+    flanks (input sequences and final consensus sequences): the repeat pair must start and end within a
+    tolerance of each sequence end. The tolerance is 10% of the sequence length (at least 50 bp) and never
+    more than half of TIR_adj/LTR_adj, which prevents internal repeats of short sequences from being
+    called terminal repeats.
     """
     # Read input file and get sequence length
     record = SeqIO.read(input_file, 'fasta')
@@ -2991,12 +3070,19 @@ def check_terminal_repeat(
     LTR_boundary = None
     TIR_boundary = None
 
+    def spans_termini(left, right, adj):
+        # left and right are 1-based inclusive coordinates of the outermost repeat positions
+        if anchor_ends:
+            tolerance = min(max(50, int(record_len * 0.1)), adj // 2)
+            return (left - 1) <= tolerance and (record_len - right) <= tolerance
+        return abs(right - left) >= (record_len - adj)
+
     # If TE-Aid output was not provided, the file does not exist or is empty, do self-BLAST
     if teaid_blast_out is None or not file_exists_and_not_empty(teaid_blast_out):
         os.makedirs(output_dir, exist_ok=True)
         database_file = os.path.join(output_dir, 'Tem_blast_database')
         makeblastdb_cmd = (
-            f'makeblastdb -in {input_file} -dbtype nucl -out {database_file}'
+            f'makeblastdb -in {shlex.quote(str(input_file))} -dbtype nucl -out {shlex.quote(str(database_file))}'
         )
 
         # If an error was encountered, abort and return
@@ -3020,7 +3106,7 @@ def check_terminal_repeat(
             return None, None, False
 
         blast_cmd = (
-            f'blastn -query {input_file} -db {database_file} '
+            f'blastn -query {shlex.quote(str(input_file))} -db {shlex.quote(str(database_file))} '
             f'-outfmt "6 qseqid qstart qend sstart send " '
             f'-evalue 0.05 -word_size 11 -gapopen 5 -gapextend 2 -reward 2 -penalty -3'
         )  # Set less stringent e-value for self-BLAST
@@ -3090,7 +3176,7 @@ def check_terminal_repeat(
 
         # Check if the terminal repeat spans the majority of the query sequence. Because self-BLAST is done after extension,
         # the maximum redundant extension for left and right side are both 2000.
-        if abs(LTR_largest[4] - LTR_largest[1]) >= (record_len - LTR_adj):
+        if spans_termini(LTR_largest[1], LTR_largest[4], LTR_adj):
             # Because blast use index start from 1, modify the start position
             LTR_boundary = [LTR_largest[1] - 1, LTR_largest[4]]
             found_match = 'LTR'
@@ -3115,7 +3201,7 @@ def check_terminal_repeat(
 
         # Same like LTR, check the terminal repeat-spanning region
         TIR_largest = df_TIR.iloc[df_TIR['5'].idxmax()]
-        if abs(TIR_largest[3] - TIR_largest[1]) >= (record_len - TIR_adj):
+        if spans_termini(TIR_largest[1], TIR_largest[3], TIR_adj):
             TIR_boundary = [TIR_largest[1] - 1, TIR_largest[3]]
             found_match = 'TIR'
         else:
@@ -3429,23 +3515,29 @@ def find_poly_a_end_position(input_file, poly_patterns="A", min_length=10):
                         poly_length += 1
                     else:
                         if poly_length >= min_length:
-                            return i + poly_length  # Return end position
+                            # The run occupies i + 1 .. i + poly_length (0-based); return its exclusive end
+                            return i + poly_length + 1
                         poly_length = 0
                         interruption_used = False
 
             # For multi-character patterns (no interruptions allowed)
             else:
                 poly_length = 0
+                run_end = None
                 i = seq_length - pattern_len
 
                 while i >= seq_mid_position:
                     if sequence[i:i+pattern_len] == pattern:
+                        if poly_length == 0:
+                            # Scanning right to left: the first matched unit is the right end of the run
+                            run_end = i + pattern_len
                         poly_length += 1
                         if poly_length >= min_length:
-                            return i + pattern_len  # End position of last full match
+                            return run_end  # Exclusive end position of the whole run
                         i -= pattern_len  # Jump back by pattern length
                     else:
                         poly_length = 0
+                        run_end = None
                         i -= 1  # Move back one position
 
         return None  # No valid poly tail found
@@ -3482,7 +3574,9 @@ def calculate_con_coverage_num(consensus_file, blast_file):
 
 
 # Modify fasta header based on the bed files
-def modify_fasta_headers(bed_file_path, fasta_file_path):
+def modify_fasta_headers(bed_file_path, fasta_file_path, flip_strand=False):
+    # flip_strand: set to True when the sequences in fasta_file_path have been reverse complemented relative
+    # to the BED file, so that the strand in the new header matches the orientation of the sequence.
     # Parse the BED file and store information in a dictionary
     bed_dict = {}
     with open(bed_file_path, 'r') as bed_file:
@@ -3495,6 +3589,8 @@ def modify_fasta_headers(bed_file_path, fasta_file_path):
             start = parts[1]
             end = parts[2]
             strand = parts[5]
+            if flip_strand and strand in ('+', '-'):
+                strand = '-' if strand == '+' else '+'
             bed_dict[identifier] = f'{scaffold}:{start}-{end}({strand})'
 
     # Process the FASTA file using SeqIO for efficient reading and writing
@@ -3791,7 +3887,7 @@ def sum_non_overlapping_lengths(blast_file, te_aid_blast=False, pident_min=80, e
                     merged.append([start, end])
                 else:
                     merged[-1][1] = max(merged[-1][1], end)
-            total_length += sum(end - start for start, end in merged)
+            total_length += sum(end - start + 1 for start, end in merged)
 
         return total_length
 

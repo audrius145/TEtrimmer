@@ -44,7 +44,7 @@ def low_copy_full_blast_and_terminal_check_plus_teaid_plotting(
         os.path.dirname(os.path.abspath(__file__)), 'TE-Aid-master'
     )
     # At least 2 lines need to meet the requirement
-    if blast_full_length_n >= 1:
+    if blast_full_length_n >= 2:
         check_blast = True
     else:
         check_blast = False
@@ -208,6 +208,7 @@ class TEAid:
             self.input_file,
             self.TE_aid_output_dir,
             teaid_blast_out=blast_out,
+            anchor_ends=True,  # input and final consensus sequences do not carry extension flanks
         )
 
         return found_match

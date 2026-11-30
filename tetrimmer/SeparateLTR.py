@@ -1,5 +1,6 @@
 import logging
 import os
+import shlex
 import subprocess
 
 import click
@@ -101,7 +102,7 @@ def detect_ltr_for_sequence(record, output_dir):
     # Prepare BLAST database and output paths
     database_file = os.path.join(sequence_folder, 'temp_blast_database')
     makeblastdb_cmd = (
-        f'makeblastdb -in {sequence_file} -dbtype nucl -out {database_file}'
+        f'makeblastdb -in {shlex.quote(str(sequence_file))} -dbtype nucl -out {shlex.quote(str(database_file))}'
     )
 
     try:
@@ -118,7 +119,7 @@ def detect_ltr_for_sequence(record, output_dir):
         return None
 
     blast_cmd = (
-        f'blastn -query {sequence_file} -db {database_file} '
+        f'blastn -query {shlex.quote(str(sequence_file))} -db {shlex.quote(str(database_file))} '
         f'-outfmt "6 qseqid qstart qend sstart send" '
         f'-evalue 0.05 -word_size 11 -gapopen 5 -gapextend 2 -reward 2 -penalty -3'
     )  # Set a higher evalue for self-blast
