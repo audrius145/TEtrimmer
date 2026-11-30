@@ -836,12 +836,47 @@ def extract_fasta(
     return fasta_out_flank_file_nucleotide_clean, bed_out_flank_file_dup
 
 
-def align_sequences(input_file, output_dir, max_run_time=3600):
+def mafft_mode_options(sequence_n, max_length, final=False):
+    """
+    Choose the MAFFT alignment strategy.
+
+    final alignment of a small cluster of short sequences  -> L-INS-i  (--localpair --maxiterate 2)
+        Local pairwise alignments suit one alignable region (the TE) with unrelated flanks, so this is used
+        for the final alignment of short elements (SINE, MITE, short DNA TEs), which defines the boundaries,
+        the TSDs and the consensus sequence.
+        L-INS-i aligns every pair of sequences, so its run time grows with (number of sequences x length)^2.
+        Measured on one core: 60 sequences of 2200 bp take about 70 seconds, 100 sequences of 3000 bp take
+        several minutes, and --maxiterate 1000 takes 2.5 to 3 times longer. It is therefore only used when
+        there are at most 100 sequences, no sequence is longer than 3000 bp, and
+        (number of sequences x longest sequence) <= 132000, which is the size of the 70 second case.
+    everything else                                        -> FFT-NS-2 (--retree 2)
+        With --memsave when a sequence is longer than 10000 bp.
+
+    :param sequence_n: int, number of sequences
+    :param max_length: int, length of the longest sequence
+    :param final: boolean, True for the final alignment of a cluster. Default: False
+    :return: tuple, name of the strategy and list of MAFFT options
+    """
+    if (
+        final
+        and sequence_n <= 100
+        and max_length <= 3000
+        and sequence_n * max_length <= 132000
+    ):
+        return 'L-INS-i', ['--localpair', '--maxiterate', '2']
+    if max_length > 10000:
+        return 'FFT-NS-2 memsave', ['--memsave', '--retree', '2']
+    return 'FFT-NS-2', ['--retree', '2']
+
+
+def align_sequences(input_file, output_dir, max_run_time=3600, final=False):
     """
     Aligns FASTA sequences using MAFFT
 
     :param input_file: str, input file path
     :param output_dir: str, output file directory
+    :param final: boolean, True for the final alignment of a cluster, which uses a more accurate MAFFT
+    strategy when the alignment is small enough, see mafft_mode_options(). Default: False
     :return: absolute path for multiple sequence alignment file
     """
     input_file_n = os.path.basename(input_file)
@@ -849,22 +884,21 @@ def align_sequences(input_file, output_dir, max_run_time=3600):
         output_dir, f'{os.path.basename(input_file)}_aln.fa'
     )
 
-    # Read the top 5 sequences and determine if any are longer than 10000 bp
-    long_sequences = False
+    # Number of sequences and length of the longest sequence decide the MAFFT strategy
+    sequence_n = 0
+    max_length = 0
     with open(input_file, 'r') as f:
-        for i, record in enumerate(SeqIO.parse(f, 'fasta')):
-            if len(record.seq) > 10000:
-                long_sequences = True
-                break
-            if i >= 10:  # Only check the top 10 sequences
-                break
+        for record in SeqIO.parse(f, 'fasta'):
+            sequence_n += 1
+            max_length = max(max_length, len(record.seq))
+
+    mafft_mode, mafft_options = mafft_mode_options(sequence_n, max_length, final=final)
+    logging.debug(
+        f'MAFFT {mafft_mode} for {input_file_n} ({sequence_n} sequences, longest {max_length} bp)'
+    )
 
     # Construct the command as a list of strings
-    mafft_cmd = ['mafft', '--quiet', '--nuc', '--retree', '1', input_file]
-
-    # If any of the top 5 sequences are longer than 10000, add --memsave to save memory
-    if long_sequences:
-        mafft_cmd.insert(1, '--memsave')  # Insert after 'mafft'
+    mafft_cmd = ['mafft', '--quiet', '--nuc'] + mafft_options + [input_file]
 
     try:
         # Execute the command

@@ -302,7 +302,8 @@ def final_MSA(
 
     # Align extended TE sequences
     # align_sequences() will return extended MSA in absolute file
-    bed_fasta_mafft_with_gap = align_sequences(bed_fasta, output_dir, max_run_time=max_thread_time)
+    # This alignment defines the boundaries and the consensus sequence, use the more accurate MAFFT strategy
+    bed_fasta_mafft_with_gap = align_sequences(bed_fasta, output_dir, max_run_time=max_thread_time, final=True)
 
     if not os.path.isfile(bed_fasta_mafft_with_gap):
         logging.error(
