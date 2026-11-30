@@ -257,6 +257,24 @@ def fasta_file_to_dict(input_file, separate_name=False):
     return sequences
 
 
+def rule_based_blast_evalue(query_length):
+    """
+    E-value for genome searches, chosen from the query length.
+
+    An e-value is a minimum alignment score. A fixed, very strict value like 1e-40 needs roughly 100 bp of
+    perfect match (about 200 bp at 80% identity) in a large genome, which rejects most hits of short
+    elements and many diverged copies of long ones, even when they pass the minimum hit length filter.
+    Short hits and chance matches are still removed by the minimum alignment length and the query
+    coverage filters.
+
+    query length <  500 bp  -> 1e-10  (SINE, MITE and other short elements)
+    query length >= 500 bp  -> 1e-20
+    """
+    if query_length < 500:
+        return '1e-10'
+    return '1e-20'
+
+
 def blast(
     seq_file,
     blast_database_path,
@@ -266,7 +284,7 @@ def blast(
     task=None,
     seq_obj=None,
     blast_qcov_hsp_perc=15,
-    evalue='1e-40',
+    evalue=None,
     mmseqs_database_dir = None,
     max_run_time=3600
 ):
@@ -282,6 +300,8 @@ def blast(
     :param task: str, BLAST task type ("blastn", "dc-megablast", "megablast"). Default: value of the
     TETRIMMER_BLAST_TASK environment variable (set by --blast_task), otherwise "dc-megablast"
     :param seq_obj: object (optional), sequence object to update with BLAST hits
+    :param evalue: str (optional), BLAST e-value. Default: value of the TETRIMMER_BLAST_EVALUE environment
+    variable (set by --blast_evalue), otherwise chosen from the query length by rule_based_blast_evalue()
     :return: tuple, output BED file name and BLAST hit count for each sequence
     """
     input_file = seq_file
@@ -304,6 +324,16 @@ def blast(
     if search_type == 'blast':
         if task is None:
             task = os.environ.get('TETRIMMER_BLAST_TASK', 'dc-megablast')
+
+        if evalue is None:
+            evalue = os.environ.get('TETRIMMER_BLAST_EVALUE')
+        if evalue is None:
+            try:
+                query_length = sum(len(record.seq) for record in SeqIO.parse(input_file, 'fasta'))
+            except Exception:
+                query_length = 0
+            # An unreadable or empty query gets the value for long sequences
+            evalue = rule_based_blast_evalue(query_length if query_length > 0 else 500)
 
         # Run blastn directly (no shell pipe) so that a blastn failure is not masked by the exit
         # status of a downstream awk, and a timeout kills blastn itself.

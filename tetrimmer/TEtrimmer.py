@@ -250,6 +250,14 @@ TEtrimmer_version = "1.7.4"
     '"blastn" is the most sensitive and the slowest. Default: dc-megablast',
 )
 @click.option(
+    '--blast_evalue',
+    default=None,
+    type=float,
+    help='E-value used for all blastn genome searches. By default the e-value is chosen from the length of '
+    'the query sequence: 1e-10 for sequences shorter than 500 bp (SINE, MITE and other short elements) and '
+    '1e-20 for longer sequences. TEtrimmer <= 1.7.4 used 1e-40 for all sequences. Default: rule based',
+)
+@click.option(
     '--ext_thr',
     type=float,
     help='The threshold to call “N” at a position. For example, if the most conserved nucleotide in a MSA column'
@@ -437,6 +445,7 @@ def main(
     max_cluster_num,
     cons_thr,
     blast_task,
+    blast_evalue,
     ext_thr,
     ext_step,
     max_ext,
@@ -598,6 +607,14 @@ def main(
     # The BLAST task is read by functions.blast() in the main and in all worker processes
     os.environ['TETRIMMER_BLAST_TASK'] = blast_task
 
+    # A user defined e-value replaces the rule based e-value in functions.blast()
+    if blast_evalue is not None:
+        if blast_evalue <= 0:
+            raise click.BadParameter('--blast_evalue has to be greater than 0.')
+        os.environ['TETRIMMER_BLAST_EVALUE'] = str(blast_evalue)
+    else:
+        os.environ.pop('TETRIMMER_BLAST_EVALUE', None)
+
     if min_seq_num is None:
         min_seq_num = default_values.get('min_seq_num')
         if min_seq_num < 10:
@@ -657,6 +674,7 @@ def main(
         "max_cluster_num": max_cluster_num,
         "cons_thr": cons_thr,
         "blast_task": blast_task,
+        "blast_evalue": blast_evalue if blast_evalue is not None else "rule based (1e-10 if < 500 bp, else 1e-20)",
         "ext_thr": ext_thr,
         "ext_step": ext_step,
         "max_ext": max_ext,
