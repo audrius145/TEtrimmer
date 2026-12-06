@@ -1353,19 +1353,20 @@ def analyze_sequence(
     #####################################################################################################
     input_orf_domain_plot = None
     try:
-        input_orf_pfam_obj = PlotPfam(
-            seq_file,
-            MSA_dir,
-            pfam_database_dir=pfam_dir,
-            mini_orf=mini_orf,
-            after_tetrimmer=False,
-        )
+        if blast_hits_count != 0:
+            input_orf_pfam_obj = PlotPfam(
+                seq_file,
+                MSA_dir,
+                pfam_database_dir=pfam_dir,
+                mini_orf=mini_orf,
+                after_tetrimmer=False,
+            )
 
-        # "run_getorf()" function will return 'True' if any ORF was detected. Otherwise, it will return 'False'.
-        if input_orf_pfam_obj.run_getorf():
-            # "run_pfam_scan()" will return 'True' if any PFAM domains were found. Otherwise, it will return 'False'.
-            _pfam_scan_result = input_orf_pfam_obj.run_pfam_scan()
-            input_orf_domain_plot = input_orf_pfam_obj.orf_domain_plot()
+            # "run_getorf()" function will return 'True' if any ORF was detected. Otherwise, it will return 'False'.
+            if input_orf_pfam_obj.run_getorf():
+                # "run_pfam_scan()" will return 'True' if any PFAM domains were found. Otherwise, it will return 'False'.
+                _pfam_scan_result = input_orf_pfam_obj.run_pfam_scan()
+                input_orf_domain_plot = input_orf_pfam_obj.orf_domain_plot()
 
     except Exception as e:
         input_orf_domain_plot = None
