@@ -10,6 +10,7 @@ import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 from Bio import AlignIO, Phylo
+from Bio.Seq import Seq
 from matplotlib.colors import ListedColormap
 from sklearn.cluster import DBSCAN
 from sklearn.decomposition import PCA
@@ -51,20 +52,28 @@ class CleanAndSelectColumn:
         self.alignment_filtered_len = None
         self.calculation_proportion()
 
+    def alignment_matrix(self):
+        """
+        :return: the alignment as a 2D uint8 array, one row per sequence and one column per alignment position
+        """
+        return np.array(
+            [np.frombuffer(str(record.seq).encode('latin-1'), dtype=np.uint8) for record in self.alignment]
+        )
+
     def calculation_proportion(self):
         """
         Method: calculate nucleotide proportion in each column
         """
-        sequences = [record.seq for record in self.alignment]
+        lower_case_matrix = self.alignment_matrix() | 0x20
+        nucleotide_counts = {
+            nucleotide: (lower_case_matrix == ord(nucleotide)).sum(axis=0).tolist()
+            for nucleotide in 'acgt'
+        }
 
         # Loop through each column of the alignment
         for i in range(self.alignment_length):
             # Count the number of each nucleotide in this column
-            counts = {'a': 0, 'c': 0, 'g': 0, 't': 0}
-            for sequence in sequences:
-                nucleotide = sequence[i].lower()
-                if nucleotide in counts:
-                    counts[nucleotide] += 1
+            counts = {nucleotide: nucleotide_counts[nucleotide][i] for nucleotide in 'acgt'}
 
             # Calculate the proportion of each nucleotide
             total = sum(counts.values())
@@ -84,14 +93,17 @@ class CleanAndSelectColumn:
         Replace nucleotides with proportions below threshold with a gap character
         :return: the absolute path of column clean MSA
         """
-        for i in range(self.alignment_length):
-            for j, record in enumerate(self.alignment):
-                nucleotide = record.seq[i]
-                if (
-                    nucleotide in self.proportions[i]
-                    and self.proportions[i][nucleotide] < self.threshold
-                ):
-                    self.alignment[j].seq = record.seq[:i] + '-' + record.seq[i + 1 :]
+        matrix = self.alignment_matrix()
+        below_threshold = np.zeros(matrix.shape, dtype=bool)
+        for nucleotide in 'acgt':
+            rare_columns = np.array(
+                [self.proportions[i][nucleotide] < self.threshold for i in range(self.alignment_length)],
+                dtype=bool,
+            )
+            below_threshold |= (matrix == ord(nucleotide)) & rare_columns
+        matrix[below_threshold] = ord('-')
+        for j in np.flatnonzero(below_threshold.any(axis=1)).tolist():
+            self.alignment[j].seq = Seq(matrix[j].tobytes().decode('latin-1'))
 
         output_file = os.path.join(
             output_dir, f'{os.path.basename(self.input_file)}_cl.fa'
@@ -114,13 +126,13 @@ class CleanAndSelectColumn:
             dis_col_threshold = 0.85
 
         # Delete highly conserved columns
-        columns_to_delete = []
+        columns_to_delete = set()
         for i in range(self.alignment_length):
             if (any(proportion > dis_col_threshold for proportion in self.proportions[i].values())
                     and any(proportion != 0 for proportion in self.proportions[i].values())
             ):
 
-                columns_to_delete.append(i)
+                columns_to_delete.add(i)
 
         columns_to_keep = []
         for i in range(self.alignment_length):
